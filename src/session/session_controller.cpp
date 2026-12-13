@@ -17,6 +17,8 @@ const char *toString(SessionState state)
     switch (state) {
     case SessionState::Active:
         return "Active";
+    case SessionState::AuthorizationPreview:
+        return "AuthorizationPreview";
     case SessionState::Login:
         return "Login";
     case SessionState::Locking:
@@ -31,7 +33,8 @@ const char *toString(SessionState state)
 
 SessionController::SessionController(SecureContainer *secure, Delegate *delegate,
                                      SessionState initial)
-    : m_secure(secure)
+    : m_previewInput(secure)
+    , m_secure(secure)
     , m_delegate(delegate)
     , m_state(initial)
 {
@@ -44,6 +47,36 @@ SessionController::SessionController(SecureContainer *secure, Delegate *delegate
 }
 
 SessionController::~SessionController() = default;
+
+bool SessionController::PreviewInput::onKey(
+        input::Timestamp, uint32_t code, bool pressed)
+{
+    if (m_secure)
+        m_secure->authorizationKey(code, pressed);
+
+    return true;
+}
+
+bool SessionController::PreviewInput::onPointerMotion(
+        input::Timestamp, const base::PointF &position)
+{
+    if (m_secure)
+        m_secure->authorizationMotion(position);
+
+    return true;
+}
+
+bool SessionController::PreviewInput::onPointerButton(
+        input::Timestamp,
+        const base::PointF &position,
+        uint32_t button,
+        bool pressed)
+{
+    if (m_secure)
+        m_secure->authorizationButton(position, button, pressed);
+
+    return true;
+}
 
 void SessionController::setState(SessionState state)
 {
@@ -59,8 +92,12 @@ void SessionController::setState(SessionState state)
         // Locked and Active wait for the transition's last frame to be presented.
         if (state == SessionState::Locking || state == SessionState::Unlocking)
             m_secure->setCovered(state == SessionState::Locking, true);
-        else if (state == SessionState::Login)
+        else if (state == SessionState::Login
+                 || state == SessionState::AuthorizationPreview)
             m_secure->setCovered(true, false);
+
+        m_secure->setAuthorizationPreview(
+                state == SessionState::AuthorizationPreview);
     }
     if (blocked != wasBlocked && m_delegate) {
         if (blocked)
@@ -75,8 +112,34 @@ void SessionController::setState(SessionState state)
         observer->onSessionStateChanged(state);
 }
 
+bool SessionController::beginAuthorizationPreview()
+{
+    if (m_state != SessionState::Active)
+        return false;
+
+    setState(SessionState::AuthorizationPreview);
+    return true;
+}
+
+bool SessionController::endAuthorizationPreview()
+{
+    if (m_state != SessionState::AuthorizationPreview)
+        return false;
+
+    setState(SessionState::Active);
+    return true;
+}
+
 bool SessionController::requestLock()
 {
+    // An actual lock supersedes an authorization preview.
+    if (m_state == SessionState::AuthorizationPreview) {
+        setState(SessionState::Locking);
+        if (m_secure)
+            m_secure->setCovered(true, false);
+        return true;
+    }
+
     // A lock asked for while an unlock is under way cancels it: the lock
     // screen comes back at once and has to be authenticated again.
     if (m_state == SessionState::Unlocking && m_unlockingFrom == SessionState::Locked) {

@@ -27,6 +27,8 @@ class Node;
 
 namespace nord::session {
 
+class AuthorizationPreviewPanel;
+
 struct SecureOutput {
     std::string name;
     base::Rect bounds;
@@ -61,6 +63,31 @@ public:
     scene::Node *shieldContainer() const { return m_shield; }
 
     void setBlocked(bool blocked);
+    void setAuthorizationPreview(bool enabled);
+    void recordAuthorizationInput(bool keyboard);
+
+    void setAuthorizationRequest(
+            const std::string &account,
+            const std::string &operation,
+            const std::string &application)
+    {
+        m_previewAccount = account;
+        m_previewOperation = operation;
+        m_previewApplication = application;
+        m_previewDecision.reset();
+    }
+
+    std::optional<bool> takeAuthorizationDecision()
+    {
+        auto result = m_previewDecision;
+        m_previewDecision.reset();
+        return result;
+    }
+
+    void authorizationKey(uint32_t code, bool pressed);
+    void authorizationMotion(const base::PointF &position);
+    void authorizationButton(const base::PointF &position,
+                             uint32_t button, bool pressed);
 
     // Without `animate` it is there at once.
     void setCovered(bool covered, bool animate);
@@ -104,6 +131,7 @@ public:
 
 private:
     void rebuildShield(bool crossfade = false);
+    void rebuildAuthorizationPreview();
     void refreshWallpaper(bool crossfade = false);
     std::string m_settingsFile;
     std::string m_watchedSettings;
@@ -119,6 +147,14 @@ private:
     scene::Node *m_root = nullptr;
     scene::Node *m_shield = nullptr;
     scene::Node *m_auth = nullptr;
+    scene::Node *m_authorizationPreview = nullptr;
+    AuthorizationPreviewPanel *m_previewPanel = nullptr;
+    std::string m_previewAccount;
+    std::string m_previewOperation;
+    std::string m_previewApplication;
+    std::optional<bool> m_previewDecision;
+    bool m_previewKeyboardReceived = false;
+    bool m_previewPointerReceived = false;
     std::vector<scene::ColorNode *> m_shieldRects;
     std::vector<SecureOutput> m_outputs;
     bool m_blocked = false;

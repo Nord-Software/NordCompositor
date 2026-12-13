@@ -29,6 +29,8 @@ public:
 
     virtual bool restrictsInput() const = 0;
 
+    virtual bool allowsSecureShortcuts() const { return true; }
+
     virtual EventSink *secureInput() const { return nullptr; }
 
     // Null means nothing is targetable.

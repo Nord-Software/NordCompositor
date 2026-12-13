@@ -11,9 +11,17 @@
 #include "base/timer.h"
 #include "base/url.h"
 #include "core/main_loop.h"
+#include "core/logging.h"
 #include "core/preferences.h"
 #include "scene/node.h"
 #include "ui/bitmap.h"
+#include "toolkit/toolkit_host.h"
+#include "ui/embedded_window.h"
+#include "ui/button.h"
+#include "ui/label.h"
+#include "ui/text_field.h"
+#include "ui/event.h"
+#include <linux/input-event-codes.h>
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
@@ -292,6 +300,279 @@ private:
 
 } // namespace
 
+
+// Embedded controls, owned entirely by the compositor.
+// No public Wayland surface or external input method.
+
+class AuthorizationPreviewPanel final : public scene::Node
+{
+public:
+    AuthorizationPreviewPanel(
+            int width, int height, double scale,
+            const std::string &accountName,
+            const std::string &operation,
+            const std::string &application,
+            std::function<void(bool)> decision)
+        : Node("protected-credential-panel")
+        , m_decision(std::move(decision))
+    {
+        setExcludedFromCapture(true);
+
+        toolkit::application();
+
+        m_window = std::make_unique<ui::EmbeddedWindow>();
+
+        auto content = std::make_unique<ui::View>();
+
+        auto *title = content->addChild<ui::Label>(
+                "Administrator authorization");
+
+        title->setFontSize(20);
+        title->setWeight(600);
+        title->setGeometry({24, 20, double(width - 48), 32});
+
+        auto *account = content->addChild<ui::Label>(
+                accountName.empty()
+                    ? "nordtest | Development session"
+                    : accountName + " | Current session");
+
+        account->setGeometry({24, 62, double(width - 48), 24});
+
+        auto *instructions = content->addChild<ui::Label>(
+                application.empty()
+                    ? "Press four number keys to test protected input."
+                    : operation + ": " + application
+                        + "\\nEnter four dummy characters.");
+
+        instructions->setWrap(true);
+        instructions->setGeometry({
+            24, 94, double(width - 48), 36
+        });
+
+        m_field = content->addChild<ui::TextField>();
+
+        m_field->setEchoMode(ui::TextField::EchoMode::Password);
+        m_field->setPlaceholder("Dummy input only");
+        m_field->setMaximumLength(16);
+        m_field->setClipboardEnabled(false);
+        m_field->setContextMenuEnabled(false);
+        m_field->setSelectByMouse(false);
+
+        m_field->setGeometry({
+            24, 140, double(width - 48), 42
+        });
+
+        m_status = content->addChild<ui::Label>(
+                "Preview only - do not enter your password.");
+
+        m_status->setGeometry({
+            24, 190, double(width - 48), 28
+        });
+
+        auto *cancel = content->addChild<ui::Button>("Cancel");
+
+        cancel->setGeometry({
+            24, double(height - 64), 110, 40
+        });
+
+        auto *authorize = content->addChild<ui::Button>(
+                "Test authorization");
+
+        authorize->setGeometry({
+            double(width - 204),
+            double(height - 64),
+            180, 40
+        });
+
+        cancel->onClicked = [this] {
+            m_field->clear();
+            m_status->setText("Preview cancelled.");
+            m_field->setFocus();
+
+            CF_INFO(cfCompositor)
+                    << "PASS: Protected credential preview cancelled";
+
+            if (m_decision)
+                m_decision(false);
+        };
+
+        authorize->onClicked = [this] {
+            submit();
+        };
+
+        m_field->onAccepted = [this] {
+            submit();
+        };
+
+        m_window->setContentView(std::move(content));
+        m_window->setScale(scale);
+        m_window->setSize({
+            double(width), double(height)
+        });
+
+        m_window->setActive(true);
+        m_window->setKeyboardFocus(true);
+
+        m_field->setFocus();
+
+        m_texture = std::make_unique<toolkit::PanelTexture>(
+                m_window.get());
+
+        m_window->onRenderRequested = [this] {
+            m_dirty = true;
+            notifyChanged();
+        };
+    }
+
+    ~AuthorizationPreviewPanel() override
+    {
+        m_window->onRenderRequested = {};
+        m_field->clear();
+        m_texture.reset();
+        toolkit::destroyWindow(m_window);
+    }
+
+    Content content() const override
+    {
+        return Content::Translucent;
+    }
+
+    void releaseRenderResources() override
+    {
+        m_texture->releaseRenderResources();
+    }
+
+    void key(uint32_t code, bool pressed)
+    {
+        ui::KeyEvent event;
+
+        // Deliberately discard the actual number typed.
+        // All number keys become the same dummy character.
+
+        if (code >= KEY_1 && code <= KEY_0) {
+            event.key = 'x';
+            event.text = "x";
+        } else if (code == KEY_BACKSPACE) {
+            event.key = 0xff08;
+        } else if (code == KEY_ENTER || code == KEY_KPENTER) {
+            event.key = 0xff0d;
+        } else if (code == KEY_TAB) {
+            event.key = 0xff09;
+        } else if (code == KEY_ESC) {
+            if (pressed) {
+                m_field->clear();
+                m_status->setText("Preview cancelled.");
+                m_field->setFocus();
+
+                if (m_decision)
+                    m_decision(false);
+            }
+            return;
+        } else {
+            return;
+        }
+
+        m_window->key(event, pressed);
+    }
+
+    void motion(const base::PointF &position)
+    {
+        const auto bounds = absoluteGeometry();
+
+        const ui::PointF local{
+            position.x() - bounds.x(),
+            position.y() - bounds.y()
+        };
+
+        const bool inside =
+                local.x >= 0 && local.y >= 0
+                && local.x < bounds.width()
+                && local.y < bounds.height();
+
+        if (inside || m_pressed) {
+            if (!m_inside) {
+                m_window->pointerEnter(local);
+                m_inside = true;
+            }
+
+            m_window->pointerMove(local);
+
+        } else if (m_inside) {
+            m_window->pointerLeave();
+            m_inside = false;
+        }
+    }
+
+    void button(const base::PointF &position,
+                uint32_t code, bool pressed)
+    {
+        if (code != BTN_LEFT)
+            return;
+
+        motion(position);
+
+        if (pressed && !m_inside)
+            return;
+
+        if (!pressed && !m_pressed)
+            return;
+
+        m_pressed = pressed;
+
+        m_window->pointerButton(
+                ui::MouseButton::Left, pressed);
+
+        if (!pressed)
+            motion(position);
+    }
+
+protected:
+    void paint(render::Renderer &renderer,
+               const base::Rect &bounds) const override
+    {
+        const bool dirty = m_dirty;
+        m_dirty = false;
+
+        if (auto *texture = m_texture->texture(renderer, dirty))
+            renderer.drawTexture(texture, bounds, 1.0f);
+    }
+
+private:
+    void submit()
+    {
+        const bool valid = m_field->text().size() == 4;
+
+        m_field->clear();
+
+        m_status->setText(valid
+                ? "Protected input test passed."
+                : "Enter exactly four dummy characters.");
+
+        m_field->setFocus();
+
+        if (valid) {
+            CF_INFO(cfCompositor)
+                    << "PASS: Protected credential preview submitted";
+
+            if (m_decision)
+                m_decision(true);
+        }
+    }
+
+    std::unique_ptr<ui::EmbeddedWindow> m_window;
+    std::unique_ptr<toolkit::PanelTexture> m_texture;
+
+    std::function<void(bool)> m_decision;
+
+    ui::TextField *m_field = nullptr;
+    ui::Label *m_status = nullptr;
+
+    mutable bool m_dirty = true;
+    bool m_inside = false;
+    bool m_pressed = false;
+};
+
+
 SecureContainer::SecureContainer(scene::Node *root)
     : m_settingsFile(preferencesFile("services"))
     , m_root(root)
@@ -303,6 +584,159 @@ SecureContainer::SecureContainer(scene::Node *root)
 }
 
 SecureContainer::~SecureContainer() = default;
+
+void SecureContainer::setAuthorizationPreview(bool enabled)
+{
+    if (!enabled) {
+        m_previewPanel = nullptr;
+        m_previewAccount.clear();
+        m_previewOperation.clear();
+        m_previewApplication.clear();
+        m_previewDecision.reset();
+    }
+    if (!enabled) {
+        if (m_authorizationPreview) {
+            m_auth->removeChild(m_authorizationPreview);
+            m_authorizationPreview = nullptr;
+        }
+        return;
+    }
+
+    if (!m_authorizationPreview) {
+        m_previewKeyboardReceived = false;
+        m_previewPointerReceived = false;
+
+        m_authorizationPreview = m_auth->addChild(
+                std::make_unique<scene::Node>(
+                        "authorization-preview"));
+    }
+
+    rebuildAuthorizationPreview();
+}
+
+void SecureContainer::recordAuthorizationInput(bool keyboard)
+{
+    if (!m_authorizationPreview)
+        return;
+
+    bool &received = keyboard
+            ? m_previewKeyboardReceived
+            : m_previewPointerReceived;
+
+    if (received)
+        return;
+
+    received = true;
+
+    CF_INFO(cfCompositor)
+            << (keyboard
+                ? "PASS: Protected keyboard input received"
+                : "PASS: Protected pointer input received");
+
+}
+
+void SecureContainer::authorizationKey(uint32_t code, bool pressed)
+{
+    if (m_previewPanel)
+        m_previewPanel->key(code, pressed);
+
+    if (pressed)
+        recordAuthorizationInput(true);
+}
+
+void SecureContainer::authorizationMotion(
+        const base::PointF &position)
+{
+    if (m_previewPanel)
+        m_previewPanel->motion(position);
+}
+
+void SecureContainer::authorizationButton(
+        const base::PointF &position,
+        uint32_t button, bool pressed)
+{
+    if (m_previewPanel)
+        m_previewPanel->button(position, button, pressed);
+
+    if (pressed)
+        recordAuthorizationInput(false);
+}
+
+void SecureContainer::rebuildAuthorizationPreview()
+{
+    m_previewPanel = nullptr;
+    if (!m_authorizationPreview)
+        return;
+
+    while (!m_authorizationPreview->children().empty())
+        m_authorizationPreview->removeChild(
+                m_authorizationPreview->children().back());
+
+    for (const auto &output : m_outputs) {
+        auto cover = std::make_unique<scene::ColorNode>(
+                render::Color{0.035f, 0.065f, 0.12f, 1.0f},
+                "authorization-shield");
+
+        cover->setGeometry(output.bounds);
+
+        auto indicator = std::make_unique<scene::ColorNode>(
+                render::Color{0.25f, 0.8f, 0.95f, 1.0f},
+                "authorization-indicator");
+
+        indicator->setGeometry(base::Rect(
+                0, 0, output.bounds.width(), 6));
+
+        cover->addChild(std::move(indicator));
+
+
+
+        m_authorizationPreview->addChild(std::move(cover));
+    }
+
+    m_authorizationPreview->notifyChanged();
+
+
+    if (m_outputs.empty() || !core::mainLoop())
+        return;
+
+    const auto primary = std::find_if(
+            m_outputs.begin(), m_outputs.end(),
+            [](const SecureOutput &output) {
+                return output.primary;
+            });
+
+    const auto &output = primary == m_outputs.end()
+            ? m_outputs.front()
+            : *primary;
+
+    const int width = std::min(460, output.bounds.width() - 32);
+    const int height = 290;
+
+    if (width < 340 || output.bounds.height() < height + 32)
+        return;
+
+    auto panel = std::make_unique<AuthorizationPreviewPanel>(
+            width, height, output.scale,
+            m_previewAccount,
+            m_previewOperation,
+            m_previewApplication,
+            [this](bool approved) {
+                if (!m_previewAccount.empty()
+                    && !m_previewDecision.has_value()) {
+                    m_previewDecision = approved;
+                }
+            });
+
+    panel->setGeometry(base::Rect(
+            output.bounds.x() + (output.bounds.width() - width) / 2,
+            output.bounds.y() + (output.bounds.height() - height) / 2,
+            width, height));
+
+    m_previewPanel = panel.get();
+
+    m_authorizationPreview->addChild(std::move(panel));
+}
+
 
 void SecureContainer::setBlocked(bool blocked)
 {
@@ -389,6 +823,7 @@ void SecureContainer::setOutputs(const std::vector<SecureOutput> &outputs)
         return;
     m_outputs = outputs;
     rebuildShield();
+    rebuildAuthorizationPreview();
 }
 
 bool SecureContainer::isWallpaperReady() const

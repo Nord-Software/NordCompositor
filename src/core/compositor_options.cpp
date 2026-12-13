@@ -33,6 +33,8 @@ std::optional<CompositorOptions> CompositorOptions::parse(int argc, char **argv)
                       "over.",
                       "path"});
     parser.addOption({"login", "Start the internal login screen for greetd session handoff."});
+    parser.addOption({"authorization-preview",
+                      "Enable root-controlled authorization preview."});
     parser.addOption({"appliance", "Disable desktop navigation and multitasking."});
     parser.addOption({"shell-client-fd",
                       "Inherited trusted shell connection descriptor.",
@@ -68,6 +70,12 @@ std::optional<CompositorOptions> CompositorOptions::parse(int argc, char **argv)
     parser.addOption({"log-rules",
                       "Logging rules, e.g. \"cutefish.compositor.debug=true;cutefish.drm=true\".",
                       "rules"});
+    parser.addOption({
+        "authorization-broker-fd",
+        "Inherited private development authorization channel.",
+        "fd"
+    });
+
     parser.process(argc, argv);
 
     CompositorOptions options;
@@ -133,6 +141,8 @@ std::optional<CompositorOptions> CompositorOptions::parse(int argc, char **argv)
     options.shellControlSocket = parser.value("shell-control-socket");
     options.login = parser.isSet("login");
     options.appliance = parser.isSet("appliance");
+    options.authorizationPreview =
+            parser.isSet("authorization-preview");
     options.clipboardClients = parser.values("clipboard-client");
     options.captureClients = parser.values("capture-client");
     options.computerControlClients = parser.values("computer-control-client");
@@ -147,6 +157,21 @@ std::optional<CompositorOptions> CompositorOptions::parse(int argc, char **argv)
 #endif
     options.xwaylandReadyFile = parser.value("xwayland-ready-file");
     options.logRules = parser.value("log-rules");
+
+    if (parser.isSet("authorization-broker-fd")) {
+        const auto fd = base::strings::toNumber<int>(
+                parser.value("authorization-broker-fd"));
+
+        if (!options.authorizationPreview
+            || !fd || *fd < 3
+            || *fd == options.readyFd
+            || *fd == options.shellClientFd
+            || fcntl(*fd, F_SETFD, FD_CLOEXEC) < 0) {
+            return std::nullopt;
+        }
+
+        options.authorizationBrokerFd = *fd;
+    }
 
     return options;
 }

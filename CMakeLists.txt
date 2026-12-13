@@ -631,7 +631,8 @@ add_library(nord-session STATIC
     src/session/window_debug_service.h
 )
 target_include_directories(nord-session PUBLIC src)
-target_link_libraries(nord-session PUBLIC nord-compositor-core nord-wm Nord::Toolkit)
+target_link_libraries(nord-session PUBLIC
+    nord-compositor-core nord-wm Nord::Toolkit nord-toolkit-host)
 set_target_properties(nord-session PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_library(nord-computer-control STATIC

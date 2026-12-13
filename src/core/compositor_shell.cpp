@@ -608,6 +608,18 @@ void CompositorShell::onThemeChanged()
     m_scene.root()->notifyChanged();
 }
 
+bool CompositorShell::beginAuthorizationPreview()
+{
+    return m_options.authorizationPreview
+            && m_sessionController.beginAuthorizationPreview();
+}
+
+bool CompositorShell::endAuthorizationPreview()
+{
+    return m_options.authorizationPreview
+            && m_sessionController.endAuthorizationPreview();
+}
+
 bool CompositorShell::init()
 {
     if (m_options.login) {
@@ -672,7 +684,8 @@ bool CompositorShell::init()
 
     if (!m_options.login) {
         m_windowDebugService = std::make_unique<session::WindowDebugService>(&m_windowManager);
-        m_windowDebugService->setInput(&m_inputManager);
+        if (!m_options.authorizationPreview)
+            m_windowDebugService->setInput(&m_inputManager);
         if (!m_options.noDrm)
             m_windowDebugService->setInputGate("/etc/cutefish/window-debug-input");
         m_windowDebugService->setOutputStats([this] {

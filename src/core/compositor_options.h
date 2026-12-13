@@ -26,6 +26,8 @@ struct CompositorOptions {
     std::string shellControlSocket;
     bool login = false;
     bool appliance = false;
+    bool authorizationPreview = false;
+    int authorizationBrokerFd = -1;
     // -1 when the session passed none.
     int readyFd = -1;
     int shellClientFd = -1;

@@ -540,7 +540,9 @@ void InputManager::onKey(Timestamp timestamp, uint32_t physicalCode, bool presse
                          KeyboardModifierLayout layout)
 {
     userActivity();
-    if (pressed && m_vtSwitch) {
+    if (pressed && m_vtSwitch
+        && (!m_seat->sessionGate()
+            || m_seat->sessionGate()->allowsSecureShortcuts())) {
         if (const int vt = vtForKey(physicalCode)) {
             m_vtKeys.insert(physicalCode);
             m_vtSwitch(vt);
@@ -562,7 +564,10 @@ void InputManager::onKey(Timestamp timestamp, uint32_t physicalCode, bool presse
         return;
     if (auto *gate = m_seat->sessionGate(); gate && gate->restrictsInput()) {
         if ((!suppressed || m_secureKeys.contains(evdevCode))
-            && !(m_eventSink && m_eventSink->onSecureKey(timestamp, evdevCode, pressed))
+            && !(gate->allowsSecureShortcuts()
+                 && m_eventSink
+                 && m_eventSink->onSecureKey(
+                         timestamp, evdevCode, pressed))
             && gate->secureInput()) {
             gate->secureInput()->onKey(timestamp, evdevCode, pressed);
         }

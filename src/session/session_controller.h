@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "input/session_gate.h"
+#include "input/event_sink.h"
 #include "session/secure_container.h"
 #include "session/session_state.h"
 
@@ -57,6 +58,9 @@ public:
 
     bool requestLock();
 
+    bool beginAuthorizationPreview();
+    bool endAuthorizationPreview();
+
     void notifyOutputPresented(std::string_view outputName);
 
     void notifyFramePresented();
@@ -77,7 +81,18 @@ public:
 
     scene::Node *inputRoot() const override;
 
-    input::EventSink *secureInput() const override { return m_authInput; }
+    input::EventSink *secureInput() const override
+    {
+        if (m_state == SessionState::AuthorizationPreview)
+            return &m_previewInput;
+
+        return m_authInput;
+    }
+
+    bool allowsSecureShortcuts() const override
+    {
+        return m_state != SessionState::AuthorizationPreview;
+    }
 
     void setAuthInput(input::EventSink *input) { m_authInput = input; }
 
@@ -89,6 +104,28 @@ private:
     bool everyOutputPresented() const;
     void finishTransition();
 
+    class PreviewInput final : public input::EventSink
+    {
+    public:
+        explicit PreviewInput(SecureContainer *secure)
+            : m_secure(secure) {}
+
+        bool onKey(input::Timestamp, uint32_t, bool pressed) override;
+
+        bool onPointerMotion(input::Timestamp,
+                             const base::PointF &position) override;
+
+        bool onPointerButton(
+                input::Timestamp,
+                const base::PointF &,
+                uint32_t,
+                bool pressed) override;
+
+    private:
+        SecureContainer *m_secure = nullptr;
+    };
+
+    mutable PreviewInput m_previewInput;
     input::EventSink *m_authInput = nullptr;
     SecureContainer *m_secure = nullptr;
     Delegate *m_delegate = nullptr;
