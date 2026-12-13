@@ -17,7 +17,10 @@
 #include "ui/bitmap.h"
 #include "toolkit/toolkit_host.h"
 #include "ui/embedded_window.h"
-#include "ui/button.h"
+#include "ui/color_provider.h"
+#include "ui/control_renderer.h"
+#include "ui/dialog_window.h"
+#include "ui/painter.h"
 #include "ui/label.h"
 #include "ui/text_field.h"
 #include "ui/event.h"
@@ -304,6 +307,17 @@ private:
 // Embedded controls, owned entirely by the compositor.
 // No public Wayland surface or external input method.
 
+class AuthorizationContent final : public ui::View
+{
+    void paint(ui::Painter &painter) override
+    {
+        const auto &colors = ui::ColorProvider::current();
+        const auto &theme = colors.theme();
+        painter.fillRoundedRect(localRect(), theme.windowRadius, theme.secondBackground);
+        ui::controlRenderersFor(theme).paintDialogSurface(painter, localRect(), false, colors);
+    }
+};
+
 class AuthorizationPreviewPanel final : public scene::Node
 {
 public:
@@ -322,7 +336,7 @@ public:
 
         m_window = std::make_unique<ui::EmbeddedWindow>();
 
-        auto content = std::make_unique<ui::View>();
+        auto content = std::make_unique<AuthorizationContent>();
 
         auto *title = content->addChild<ui::Label>(
                 "Administrator authorization");
@@ -342,7 +356,7 @@ public:
                 application.empty()
                     ? "Press four number keys to test protected input."
                     : operation + ": " + application
-                        + "\\nEnter four dummy characters.");
+                        + "\nEnter four dummy characters.");
 
         instructions->setWrap(true);
         instructions->setGeometry({
@@ -369,14 +383,14 @@ public:
             24, 190, double(width - 48), 28
         });
 
-        auto *cancel = content->addChild<ui::Button>("Cancel");
+        auto *cancel = content->addChild<ui::DialogButton>("Cancel");
 
         cancel->setGeometry({
             24, double(height - 64), 110, 40
         });
 
-        auto *authorize = content->addChild<ui::Button>(
-                "Test authorization");
+        auto *authorize = content->addChild<ui::DialogButton>(
+                "Test authorization", true);
 
         authorize->setGeometry({
             double(width - 204),
@@ -593,8 +607,6 @@ void SecureContainer::setAuthorizationPreview(bool enabled)
         m_previewOperation.clear();
         m_previewApplication.clear();
         m_previewDecision.reset();
-    }
-    if (!enabled) {
         if (m_authorizationPreview) {
             m_auth->removeChild(m_authorizationPreview);
             m_authorizationPreview = nullptr;
@@ -688,13 +700,10 @@ void SecureContainer::rebuildAuthorizationPreview()
 
         cover->addChild(std::move(indicator));
 
-
-
         m_authorizationPreview->addChild(std::move(cover));
     }
 
     m_authorizationPreview->notifyChanged();
-
 
     if (m_outputs.empty() || !core::mainLoop())
         return;
