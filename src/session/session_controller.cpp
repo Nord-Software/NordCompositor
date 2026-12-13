@@ -17,6 +17,8 @@ const char *toString(SessionState state)
     switch (state) {
     case SessionState::Active:
         return "Active";
+    case SessionState::Authorization:
+        return "Authorization";
     case SessionState::AuthorizationPreview:
         return "AuthorizationPreview";
     case SessionState::Login:
@@ -33,7 +35,7 @@ const char *toString(SessionState state)
 
 SessionController::SessionController(SecureContainer *secure, Delegate *delegate,
                                      SessionState initial)
-    : m_previewInput(secure)
+    : m_authorizationInput(secure)
     , m_secure(secure)
     , m_delegate(delegate)
     , m_state(initial)
@@ -48,7 +50,7 @@ SessionController::SessionController(SecureContainer *secure, Delegate *delegate
 
 SessionController::~SessionController() = default;
 
-bool SessionController::PreviewInput::onKey(
+bool SessionController::AuthorizationInput::onKey(
         input::Timestamp, uint32_t code, bool pressed)
 {
     if (m_secure)
@@ -57,7 +59,7 @@ bool SessionController::PreviewInput::onKey(
     return true;
 }
 
-bool SessionController::PreviewInput::onPointerMotion(
+bool SessionController::AuthorizationInput::onPointerMotion(
         input::Timestamp, const base::PointF &position)
 {
     if (m_secure)
@@ -66,7 +68,7 @@ bool SessionController::PreviewInput::onPointerMotion(
     return true;
 }
 
-bool SessionController::PreviewInput::onPointerButton(
+bool SessionController::AuthorizationInput::onPointerButton(
         input::Timestamp,
         const base::PointF &position,
         uint32_t button,
@@ -92,12 +94,10 @@ void SessionController::setState(SessionState state)
         // Locked and Active wait for the transition's last frame to be presented.
         if (state == SessionState::Locking || state == SessionState::Unlocking)
             m_secure->setCovered(state == SessionState::Locking, true);
-        else if (state == SessionState::Login
-                 || state == SessionState::AuthorizationPreview)
+        else if (state == SessionState::Login || authorizing())
             m_secure->setCovered(true, false);
 
-        m_secure->setAuthorizationPreview(
-                state == SessionState::AuthorizationPreview);
+        m_secure->setAuthorizationVisible(authorizing());
     }
     if (blocked != wasBlocked && m_delegate) {
         if (blocked)
@@ -112,18 +112,18 @@ void SessionController::setState(SessionState state)
         observer->onSessionStateChanged(state);
 }
 
-bool SessionController::beginAuthorizationPreview()
+bool SessionController::beginAuthorization(bool preview)
 {
     if (m_state != SessionState::Active)
         return false;
 
-    setState(SessionState::AuthorizationPreview);
+    setState(preview ? SessionState::AuthorizationPreview : SessionState::Authorization);
     return true;
 }
 
-bool SessionController::endAuthorizationPreview()
+bool SessionController::endAuthorization()
 {
-    if (m_state != SessionState::AuthorizationPreview)
+    if (!authorizing())
         return false;
 
     setState(SessionState::Active);
@@ -132,8 +132,8 @@ bool SessionController::endAuthorizationPreview()
 
 bool SessionController::requestLock()
 {
-    // An actual lock supersedes an authorization preview.
-    if (m_state == SessionState::AuthorizationPreview) {
+    // An actual lock supersedes any pending authorization.
+    if (authorizing()) {
         setState(SessionState::Locking);
         if (m_secure)
             m_secure->setCovered(true, false);
@@ -169,6 +169,8 @@ void SessionController::setDisplayConfiguration(const display::AppliedConfigurat
 void SessionController::setOutputs(const std::vector<SecureOutput> &outputs)
 {
     if (m_secure && m_secure->outputs() != outputs) {
+        if (authorizing())
+            m_presentedOutputs.clear();
         for (const auto &old : m_secure->outputs()) {
             if (std::find(outputs.begin(), outputs.end(), old) == outputs.end())
                 m_presentedOutputs.erase(old.name);
@@ -207,15 +209,19 @@ void SessionController::finishTransition()
 
 void SessionController::notifyOutputPresented(std::string_view outputName)
 {
-    if (m_state != SessionState::Locking && m_state != SessionState::Unlocking)
+    if (m_state != SessionState::Locking && m_state != SessionState::Unlocking
+        && m_state != SessionState::Authorization)
         return;
-    m_presentedOutputs.emplace(outputName);
+    if (m_presentedOutputs.emplace(outputName).second
+        && m_state == SessionState::Authorization && everyOutputPresented())
+        CF_INFO(cfCompositor) << "Protected installation prompt presented";
     finishTransition();
 }
 
 void SessionController::notifyFramePresented()
 {
-    if (m_state != SessionState::Locking && m_state != SessionState::Unlocking)
+    if (m_state != SessionState::Locking && m_state != SessionState::Unlocking
+        && m_state != SessionState::Authorization)
         return;
     if (m_secure) {
         for (const SecureOutput &output : m_secure->outputs())

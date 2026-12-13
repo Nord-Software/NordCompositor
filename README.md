@@ -42,6 +42,23 @@ It is one participant in NordOS's resource mediation
 architecture, not a replacement for all operating-system
 security boundaries.
 
+### Protected installation prompts
+
+The isolated NordOS launcher can pass a private, root-created socket
+to the compositor with `--protected-authorization-fd`. The compositor
+owns the dialog and accepts input only after every active output
+presents the protected scene. A session lock supersedes the dialog.
+
+Each request carries the account, action, application, publisher,
+version, nonce and transaction digest. The compositor returns a
+transaction-bound submission or cancellation. A separate one-use
+stream carries the password to the PAM helper. Thor decides whether
+the action is authorized.
+
+The development preview uses `--authorization-preview` with
+`--authorization-broker-fd`. It accepts dummy digits and uses a
+separate protocol. Preview messages cannot authorize an installation.
+
 ## TypewriterOS integration
 
 Nord Compositor supports a single-application appliance mode.

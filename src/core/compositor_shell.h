@@ -137,32 +137,6 @@ public:
 
     bool notifyReady();
 
-    bool beginBrokerAuthorization(
-            const std::string &account,
-            const std::string &operation,
-            const std::string &application)
-    {
-        if (m_sessionController.state()
-                != session::SessionState::Active)
-            return false;
-
-        m_secureScene.setAuthorizationRequest(
-                account, operation, application);
-
-        return beginAuthorizationPreview();
-    }
-
-    bool brokerAuthorizationActive() const
-    {
-        return m_sessionController.state()
-                == session::SessionState::AuthorizationPreview;
-    }
-
-    std::optional<bool> takeBrokerDecision()
-    {
-        return m_secureScene.takeAuthorizationDecision();
-    }
-
     bool beginAuthorizationPreview();
     bool endAuthorizationPreview();
 
@@ -280,6 +254,7 @@ private:
     session::SecureContainer m_secureScene;
     session::SessionTeardown m_sessionTeardown;
     session::SessionController m_sessionController;
+    std::unique_ptr<session::AuthorizationBroker> m_authorizationBroker;
     SecureScanoutPolicy m_secureScanoutPolicy;
     IdleInhibitionPolicy m_idleInhibitionPolicy;
     ComputerControlPolicy m_computerControlPolicy;

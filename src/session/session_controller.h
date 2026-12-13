@@ -58,8 +58,13 @@ public:
 
     bool requestLock();
 
-    bool beginAuthorizationPreview();
-    bool endAuthorizationPreview();
+    bool beginAuthorization(bool preview);
+    bool endAuthorization();
+    bool authorizing() const
+    {
+        return m_state == SessionState::AuthorizationPreview
+                || m_state == SessionState::Authorization;
+    }
 
     void notifyOutputPresented(std::string_view outputName);
 
@@ -83,15 +88,20 @@ public:
 
     input::EventSink *secureInput() const override
     {
-        if (m_state == SessionState::AuthorizationPreview)
-            return &m_previewInput;
+        if (authorizing()) {
+            // A credential prompt starts accepting input only after the
+            // protected scene has replaced the desktop on all displays.
+            if (m_state == SessionState::Authorization && !everyOutputPresented())
+                return nullptr;
+            return &m_authorizationInput;
+        }
 
         return m_authInput;
     }
 
     bool allowsSecureShortcuts() const override
     {
-        return m_state != SessionState::AuthorizationPreview;
+        return !authorizing();
     }
 
     void setAuthInput(input::EventSink *input) { m_authInput = input; }
@@ -104,10 +114,10 @@ private:
     bool everyOutputPresented() const;
     void finishTransition();
 
-    class PreviewInput final : public input::EventSink
+    class AuthorizationInput final : public input::EventSink
     {
     public:
-        explicit PreviewInput(SecureContainer *secure)
+        explicit AuthorizationInput(SecureContainer *secure)
             : m_secure(secure) {}
 
         bool onKey(input::Timestamp, uint32_t, bool pressed) override;
@@ -125,7 +135,7 @@ private:
         SecureContainer *m_secure = nullptr;
     };
 
-    mutable PreviewInput m_previewInput;
+    mutable AuthorizationInput m_authorizationInput;
     input::EventSink *m_authInput = nullptr;
     SecureContainer *m_secure = nullptr;
     Delegate *m_delegate = nullptr;

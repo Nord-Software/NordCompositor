@@ -12,7 +12,9 @@
 #include "input/pointer.h"
 #include "input/pointer_delegate.h"
 #include <chrono>
+#include <cstring>
 #include <linux/input-event-codes.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "clipboard/selection.h"
@@ -31,6 +33,7 @@
 #include "scene/overlay_candidate.h"
 #include "scene/scene.h"
 #include "scene/surface_node.h"
+#include "session/authorization_credential.h"
 #include "session/secure_container.h"
 #include "session/session_controller.h"
 #include "session/session_teardown.h"
@@ -155,7 +158,7 @@ protected:
     scene::Node *surfaceContainer =
             scene.root()->addChild(std::make_unique<scene::Node>("surfaces"));
     scene::Node *secureNode =
-            scene.root()->addChild(std::make_unique<scene::Node>("secure"));
+            scene.root()->addChild(session::SecureContainer::createRoot());
     scene::Node *greeterNode =
             scene.root()->addChild(std::make_unique<scene::Node>("greeter"));
     compositor::Compositor compositor {surfaceContainer};
@@ -242,6 +245,242 @@ TEST_F(SessionLockTest, LockAndUnlockOnlyCompleteOnAPresentedFrame)
     controller.notifyFramePresented();
     EXPECT_EQ(SessionState::Active, controller.state());
     EXPECT_FALSE(controller.isBlocked());
+}
+
+TEST_F(SessionLockTest, ProtectedInputWaitsForAllOutputsAndIsNeverReplayed)
+{
+    auto *surface = makeSurface({400, 300});
+    auto delegate = std::make_unique<ClientKeyboard>();
+    auto *keys = delegate.get();
+    input::Keyboard keyboard(std::move(delegate), &seat);
+    input::InputManager input(&seat);
+    seat.setFocusedSurface(surface);
+    controller.setOutputs({{kPrimaryName, kPrimary}, {kSecondaryName, kSecondary}});
+    secure.setAuthorizationRequest({"tester", "Install", "editor", "nord", "1.0", false},
+                                   seat.xkbTracker());
+    ASSERT_TRUE(controller.beginAuthorization(false));
+    ASSERT_TRUE(secure.hasAuthorizationPanel());
+    EXPECT_FALSE(controller.beginAuthorization(true));
+    EXPECT_FALSE(controller.allowsSecureShortcuts());
+    EXPECT_FALSE(controller.allowsCapture());
+    EXPECT_FALSE(controller.allowsDirectScanout());
+    EXPECT_FALSE(controller.allowsActivation());
+    EXPECT_FALSE(controller.requestUnlock());
+    EXPECT_EQ(nullptr, controller.secureInput());
+    input.onKey({}, KEY_X, true);
+    input.onKey({}, KEY_X, false);
+    controller.notifyOutputPresented(kPrimaryName);
+    EXPECT_EQ(nullptr, controller.secureInput());
+    controller.notifyOutputPresented(kSecondaryName);
+    ASSERT_NE(nullptr, controller.secureInput());
+    input.onKey({}, KEY_ENTER, true);
+    input.onKey({}, KEY_ENTER, false);
+    EXPECT_FALSE(secure.takeAuthorizationDecision().has_value());
+    input.onKey({}, KEY_A, true);
+    input.onKey({}, KEY_A, false);
+    input.onKey({}, KEY_ESC, true);
+    EXPECT_EQ(std::optional<bool>(false), secure.takeAuthorizationDecision());
+    ASSERT_TRUE(controller.endAuthorization());
+    EXPECT_FALSE(secure.hasAuthorizationPanel());
+    EXPECT_TRUE(controller.allowsCapture());
+    EXPECT_TRUE(controller.allowsSecureShortcuts());
+    seat.setFocusedSurface(surface);
+    input.onKey({}, KEY_ESC, false);
+    EXPECT_TRUE(keys->entered.empty());
+    EXPECT_EQ(0, keys->keys);
+}
+
+TEST_F(SessionLockTest, LockSupersedesPendingAuthorizationAndDiscardsDecision)
+{
+    secure.setAuthorizationRequest({"tester", "Publish", "editor", "nord", "1.0", false},
+                                   seat.xkbTracker());
+    ASSERT_TRUE(controller.beginAuthorization(false));
+    controller.notifyFramePresented();
+    input::InputManager input(&seat);
+    for (auto key : {KEY_A, KEY_ENTER}) {
+        input.onKey({}, key, true);
+        input.onKey({}, key, false);
+    }
+    ASSERT_TRUE(controller.requestLock());
+    EXPECT_FALSE(secure.takeAuthorizationDecision().has_value());
+    EXPECT_FALSE(secure.hasAuthorizationPanel());
+    EXPECT_FALSE(controller.endAuthorization());
+    EXPECT_TRUE(controller.isBlocked());
+    controller.notifyFramePresented();
+    EXPECT_EQ(SessionState::Locked, controller.state());
+    EXPECT_FALSE(controller.beginAuthorization(true));
+    EXPECT_FALSE(controller.endAuthorization());
+}
+
+TEST_F(SessionLockTest, ProtectedInputIsWipedWhenGeometryChanges)
+{
+    secure.setAuthorizationRequest({"tester", "Publish", "editor", "nord", "1.0", false},
+                                   seat.xkbTracker());
+    ASSERT_TRUE(controller.beginAuthorization(false));
+    controller.notifyFramePresented();
+    input::InputManager input(&seat);
+    auto type = [&input](int key) {
+        input.onKey({}, key, true);
+        input.onKey({}, key, false);
+    };
+    type(KEY_A);
+    controller.setOutputs({{kPrimaryName, kSecondary}});
+    EXPECT_EQ(nullptr, controller.secureInput());
+    controller.notifyFramePresented();
+    type(KEY_ENTER);
+    EXPECT_FALSE(secure.takeAuthorizationDecision().has_value());
+    type(KEY_B);
+    type(KEY_ENTER);
+    EXPECT_EQ(std::optional<bool>(true), secure.takeAuthorizationDecision());
+    ASSERT_TRUE(controller.endAuthorization());
+}
+
+TEST_F(SessionLockTest, OnlyFullyCoveredOutputsSkipTheDesktopDuringAuthorization)
+{
+    render::OutputRenderContext context;
+    context.logicalViewport = kPrimary;
+    renderer.setOutputContext(context);
+    EXPECT_FALSE(secureNode->occludesOutput(renderer));
+    ASSERT_TRUE(controller.beginAuthorization(true));
+    EXPECT_TRUE(secureNode->occludesOutput(renderer));
+    EXPECT_TRUE(secure.authContainer()->occludesOutput(renderer));
+    context.logicalViewport = kSecondary;
+    renderer.setOutputContext(context);
+    EXPECT_FALSE(secureNode->occludesOutput(renderer));
+    controller.setOutputs({{kPrimaryName, kPrimary}, {kSecondaryName, kSecondary}});
+    EXPECT_TRUE(secureNode->occludesOutput(renderer));
+    context.logicalViewport = base::Rect(1000, 0, 801, 600);
+    renderer.setOutputContext(context);
+    EXPECT_FALSE(secureNode->occludesOutput(renderer));
+    context.logicalViewport = kPrimary;
+    renderer.setOutputContext(context);
+    ASSERT_TRUE(controller.requestLock());
+    EXPECT_FALSE(secureNode->occludesOutput(renderer));
+}
+
+TEST_F(SessionLockTest, BrokerLossClosesOnlyTheOwnedPanel)
+{
+    if (geteuid() != 0)
+        GTEST_SKIP() << "Root-created socketpairs are exercised in the NordOS test VM.";
+    int fds[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds));
+    ScopedFd peer(fds[0]);
+    session::AuthorizationBroker broker(ScopedFd{fds[1]}, true, controller,
+                                         *seat.xkbTracker(), *core::mainLoop());
+    ASSERT_TRUE(broker.start());
+    const auto packet = "NORD-AUTH-PREVIEW-1\n" + std::string(32, '1') + "\n"
+            + std::string(64, 'a') + "\ntester\nInstall\nEditor";
+    ASSERT_EQ(ssize_t(packet.size()), send(peer.get(), packet.data(), packet.size(), MSG_NOSIGNAL));
+    ASSERT_TRUE(test::runUntil([&] { return controller.authorizing(); }));
+    peer.reset();
+    EXPECT_TRUE(test::runUntil([&] { return controller.state() == SessionState::Active; }));
+    EXPECT_FALSE(secure.hasAuthorizationPanel());
+}
+
+TEST_F(SessionLockTest, PreviewCannotAuthorizeAProtectedRequest)
+{
+    if (geteuid() != 0)
+        GTEST_SKIP() << "Root-created socketpairs are exercised in the NordOS test VM.";
+    int fds[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds));
+    ScopedFd peer(fds[0]);
+    session::AuthorizationBroker broker(ScopedFd{fds[1]}, false, controller,
+                                         *seat.xkbTracker(), *core::mainLoop());
+    ASSERT_TRUE(broker.start());
+    const auto packet = "NORD-AUTH-PREVIEW-1\n" + std::string(32, '1') + "\n"
+            + std::string(64, 'a') + "\ntester\nInstall\nEditor";
+    ASSERT_EQ(ssize_t(packet.size()), send(peer.get(), packet.data(), packet.size(), MSG_NOSIGNAL));
+    char byte;
+    EXPECT_TRUE(test::runUntil([&] { return recv(peer.get(), &byte, 1, MSG_DONTWAIT) == 0; }));
+    EXPECT_EQ(SessionState::Active, controller.state());
+}
+
+TEST_F(SessionLockTest, ProtectedSubmissionBindsTheReplyAndUsesASeparateCredentialStream)
+{
+    if (geteuid() != 0)
+        GTEST_SKIP() << "Root-created socketpairs are exercised in the NordOS test VM.";
+    int fds[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds));
+    ScopedFd peer(fds[0]);
+    session::AuthorizationBroker broker(ScopedFd{fds[1]}, false, controller,
+                                         *seat.xkbTracker(), *core::mainLoop());
+    ASSERT_TRUE(broker.start());
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds));
+    ScopedFd reader(fds[0]), writer(fds[1]);
+    const auto binding = std::string(64, '1') + "\n" + std::string(64, 'a');
+    auto packet = "NORD-AUTH-REQUEST-2\n" + binding + "\ntester\nInstall\neditor\nnord\n1.0";
+    iovec data {packet.data(), packet.size()};
+    alignas(cmsghdr) char ancillary[CMSG_SPACE(sizeof(int))] {};
+    msghdr message {};
+    message.msg_iov = &data;
+    message.msg_iovlen = 1;
+    message.msg_control = ancillary;
+    message.msg_controllen = sizeof(ancillary);
+    auto *header = CMSG_FIRSTHDR(&message);
+    header->cmsg_level = SOL_SOCKET;
+    header->cmsg_type = SCM_RIGHTS;
+    header->cmsg_len = CMSG_LEN(sizeof(int));
+    std::memcpy(CMSG_DATA(header), &fds[1], sizeof(int));
+    ASSERT_EQ(ssize_t(packet.size()), sendmsg(peer.get(), &message, MSG_NOSIGNAL));
+    writer.reset();
+    ASSERT_TRUE(test::runUntil([&] { return controller.state() == SessionState::Authorization; }));
+    controller.notifyFramePresented();
+    input::InputManager input(&seat);
+    for (const int key : {KEY_A, KEY_B, KEY_C, KEY_D, KEY_E, KEY_F, KEY_G, KEY_H, KEY_I, KEY_J,
+                          KEY_BACKSPACE, KEY_K, KEY_ENTER}) {
+        input.onKey({}, key, true);
+        input.onKey({}, key, false);
+    }
+    ASSERT_TRUE(test::runUntil([&] { return controller.state() == SessionState::Active; }));
+    char bytes[256];
+    const auto reply = "NORD-AUTH-RESULT-2\n" + binding + "\nInstall\nsubmitted";
+    ASSERT_EQ(ssize_t(reply.size()), recv(peer.get(), bytes, sizeof(bytes), MSG_DONTWAIT));
+    EXPECT_EQ(reply, std::string(bytes, reply.size()));
+    ASSERT_EQ(12, recv(reader.get(), bytes, sizeof(bytes), MSG_DONTWAIT));
+    EXPECT_EQ(std::string("\0\x0a" "abcdefghik", 12), std::string(bytes, 12));
+    EXPECT_EQ(0, recv(reader.get(), bytes, sizeof(bytes), MSG_DONTWAIT));
+    EXPECT_FALSE(secure.hasAuthorizationPanel());
+}
+
+TEST(AuthorizationCredentialTest, OnlyTheFramedUtf8ValueCanBeSentOnce)
+{
+    session::AuthorizationCredential credential;
+    using Input = session::AuthorizationCredential::Input;
+    EXPECT_EQ(Input::Ignored, credential.append(XKB_KEY_Return));
+    ASSERT_EQ(Input::Accepted, credential.append(XKB_KEY_a));
+    ASSERT_EQ(Input::Accepted, credential.append(XKB_KEY_eacute));
+    credential.backspace();
+    ASSERT_EQ(Input::Accepted, credential.append(XKB_KEY_udiaeresis));
+    EXPECT_EQ(2u, credential.characters());
+    int fds[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds));
+    ScopedFd reader(fds[0]), writer(fds[1]);
+    ASSERT_TRUE(credential.sendTo(writer.get()));
+    EXPECT_EQ(0u, credential.characters());
+    EXPECT_FALSE(credential.sendTo(writer.get()));
+    char bytes[32];
+    ASSERT_EQ(5, read(reader.get(), bytes, sizeof(bytes)));
+    EXPECT_EQ(std::string("\0\3a\xc3\xbc", 5), std::string(bytes, 5));
+    EXPECT_EQ(0, read(reader.get(), bytes, sizeof(bytes)));
+}
+
+TEST(AuthorizationCredentialTest, RejectsOverflowAndClearsAfterFailedDelivery)
+{
+    session::AuthorizationCredential credential;
+    using Input = session::AuthorizationCredential::Input;
+    for (int i = 0; i < 1023; ++i)
+        ASSERT_EQ(Input::Accepted, credential.append(XKB_KEY_x));
+    EXPECT_EQ(Input::Overflow, credential.append(XKB_KEY_udiaeresis));
+    EXPECT_EQ(0u, credential.characters());
+    for (int i = 0; i < 1024; ++i)
+        ASSERT_EQ(Input::Accepted, credential.append(XKB_KEY_y));
+    EXPECT_EQ(Input::Overflow, credential.append(XKB_KEY_z));
+    EXPECT_EQ(0u, credential.characters());
+    EXPECT_EQ(Input::Accepted, credential.append(XKB_KEY_x));
+    EXPECT_FALSE(credential.sendTo(-1));
+    EXPECT_EQ(0u, credential.characters());
+    credential.backspace();
+    EXPECT_EQ(0u, credential.characters());
 }
 
 TEST_F(SessionLockTest, ASecondLockIsRefusedWhileBlocked)

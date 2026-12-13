@@ -12,6 +12,7 @@ namespace nord::session {
 enum class SessionState {
     Active,
     AuthorizationPreview,
+    Authorization,
     Login,
     Locking,
     Locked,

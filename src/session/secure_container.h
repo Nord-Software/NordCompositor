@@ -15,6 +15,7 @@
 #include "base/geometry.h"
 #include "base/signal.h"
 #include "ui/bitmap.h"
+#include "session/authorization_broker.h"
 
 namespace nord::render {
 class Renderer;
@@ -27,7 +28,7 @@ class Node;
 
 namespace nord::session {
 
-class AuthorizationPreviewPanel;
+class AuthorizationPanel;
 
 struct SecureOutput {
     std::string name;
@@ -51,6 +52,8 @@ public:
     static constexpr int kCoverDurationMs = 360;
     static constexpr int kUncoverDurationMs = 300;
 
+    static std::unique_ptr<scene::Node> createRoot();
+
     explicit SecureContainer(scene::Node *root);
     SecureContainer(const SecureContainer &) = delete;
     SecureContainer &operator=(const SecureContainer &) = delete;
@@ -63,24 +66,23 @@ public:
     scene::Node *shieldContainer() const { return m_shield; }
 
     void setBlocked(bool blocked);
-    void setAuthorizationPreview(bool enabled);
+    void setAuthorizationVisible(bool enabled);
     void recordAuthorizationInput(bool keyboard);
 
-    void setAuthorizationRequest(
-            const std::string &account,
-            const std::string &operation,
-            const std::string &application)
+    void setAuthorizationRequest(AuthorizationDetails details, const input::XkbTracker *keyboard)
     {
-        m_previewAccount = account;
-        m_previewOperation = operation;
-        m_previewApplication = application;
-        m_previewDecision.reset();
+        m_request = std::move(details);
+        m_keyboard = keyboard;
+        m_authorizationDecision.reset();
     }
+
+    bool hasAuthorizationPanel() const { return m_authorizationPanel != nullptr; }
+    bool sendCredential(int fd);
 
     std::optional<bool> takeAuthorizationDecision()
     {
-        auto result = m_previewDecision;
-        m_previewDecision.reset();
+        auto result = m_authorizationDecision;
+        m_authorizationDecision.reset();
         return result;
     }
 
@@ -131,7 +133,7 @@ public:
 
 private:
     void rebuildShield(bool crossfade = false);
-    void rebuildAuthorizationPreview();
+    void rebuildAuthorizationPanel();
     void refreshWallpaper(bool crossfade = false);
     std::string m_settingsFile;
     std::string m_watchedSettings;
@@ -147,12 +149,11 @@ private:
     scene::Node *m_root = nullptr;
     scene::Node *m_shield = nullptr;
     scene::Node *m_auth = nullptr;
-    scene::Node *m_authorizationPreview = nullptr;
-    AuthorizationPreviewPanel *m_previewPanel = nullptr;
-    std::string m_previewAccount;
-    std::string m_previewOperation;
-    std::string m_previewApplication;
-    std::optional<bool> m_previewDecision;
+    scene::Node *m_authorizationLayer = nullptr;
+    AuthorizationPanel *m_authorizationPanel = nullptr;
+    AuthorizationDetails m_request;
+    const input::XkbTracker *m_keyboard = nullptr;
+    std::optional<bool> m_authorizationDecision;
     bool m_previewKeyboardReceived = false;
     bool m_previewPointerReceived = false;
     std::vector<scene::ColorNode *> m_shieldRects;

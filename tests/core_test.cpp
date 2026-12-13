@@ -100,6 +100,27 @@ TEST(CompositorOptionsTest, TakesTheReadyDescriptor)
     close(fds[1]);
 }
 
+TEST(CompositorOptionsTest, ProtectedAndPreviewChannelsCannotOverlap)
+{
+    int fds[2];
+    ASSERT_EQ(0, pipe(fds));
+    const auto shell = std::to_string(fds[0]);
+    const auto broker = std::to_string(fds[1]);
+    EXPECT_FALSE(parse({"--authorization-broker-fd", broker}));
+    EXPECT_FALSE(parse({"--protected-authorization-fd", broker}));
+    EXPECT_FALSE(parse({"--shell-client-fd", shell, "--protected-authorization-fd", shell}));
+    EXPECT_FALSE(parse({"--shell-client-fd", shell, "--protected-authorization-fd", broker,
+                        "--authorization-preview"}));
+    EXPECT_FALSE(parse({"--shell-client-fd", shell, "--protected-authorization-fd", broker,
+                        "--no-drm"}));
+    const auto options = parse({"--shell-client-fd", shell, "--protected-authorization-fd", broker});
+    ASSERT_TRUE(options);
+    EXPECT_EQ(options->authorizationBrokerFd, fds[1]);
+    EXPECT_FALSE(options->authorizationPreview);
+    close(fds[0]);
+    close(fds[1]);
+}
+
 TEST(LoggingTest, RulesReachTheCategories)
 {
     EXPECT_TRUE(cfDrm.isEnabled(base::LogLevel::Info));

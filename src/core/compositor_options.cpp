@@ -76,6 +76,8 @@ std::optional<CompositorOptions> CompositorOptions::parse(int argc, char **argv)
         "fd"
     });
 
+    parser.addOption({"protected-authorization-fd",
+                      "Inherited private channel for protected installation review.", "fd"});
     parser.process(argc, argv);
 
     CompositorOptions options;
@@ -158,18 +160,18 @@ std::optional<CompositorOptions> CompositorOptions::parse(int argc, char **argv)
     options.xwaylandReadyFile = parser.value("xwayland-ready-file");
     options.logRules = parser.value("log-rules");
 
-    if (parser.isSet("authorization-broker-fd")) {
-        const auto fd = base::strings::toNumber<int>(
-                parser.value("authorization-broker-fd"));
-
-        if (!options.authorizationPreview
-            || !fd || *fd < 3
-            || *fd == options.readyFd
-            || *fd == options.shellClientFd
-            || fcntl(*fd, F_SETFD, FD_CLOEXEC) < 0) {
+    const bool previewFd = parser.isSet("authorization-broker-fd");
+    const bool protectedFd = parser.isSet("protected-authorization-fd");
+    if (previewFd || protectedFd) {
+        if (previewFd == protectedFd || options.authorizationPreview != previewFd
+            || (protectedFd && (options.noDrm || options.demoEnabled() || options.login
+                                || options.shellClientFd < 0)))
             return std::nullopt;
-        }
-
+        const auto fd = base::strings::toNumber<int>(parser.value(
+                previewFd ? "authorization-broker-fd" : "protected-authorization-fd"));
+        if (!fd || *fd < 3 || *fd == options.readyFd || *fd == options.shellClientFd
+            || fcntl(*fd, F_SETFD, FD_CLOEXEC) < 0)
+            return std::nullopt;
         options.authorizationBrokerFd = *fd;
     }
 

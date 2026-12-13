@@ -612,6 +612,10 @@ target_link_libraries(nord-wayland-input PUBLIC nord-input nord-wayland-core)
 set_target_properties(nord-wayland-input PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_library(nord-session STATIC
+    src/session/authorization_broker.cpp
+    src/session/authorization_broker.h
+    src/session/authorization_credential.cpp
+    src/session/authorization_credential.h
     src/session/applications_service.cpp
     src/session/applications_service.h
     src/session/power_button.cpp

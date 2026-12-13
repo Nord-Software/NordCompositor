@@ -238,7 +238,7 @@ CompositorShell::CompositorShell(const CompositorOptions &options)
     , m_screenTransition(static_cast<scene::ScreenTransitionNode *>(
               m_scene.root()->addChild(std::make_unique<scene::ScreenTransitionNode>())))
     , m_secureContainer(
-              m_scene.root()->addChild(std::make_unique<scene::Node>("secure")))
+              m_scene.root()->addChild(session::SecureContainer::createRoot()))
     , m_startupCover(static_cast<scene::ScreenTransitionNode *>(
               m_scene.root()->addChild(std::make_unique<scene::ScreenTransitionNode>())))
     , m_cursorContainer(
@@ -611,13 +611,13 @@ void CompositorShell::onThemeChanged()
 bool CompositorShell::beginAuthorizationPreview()
 {
     return m_options.authorizationPreview
-            && m_sessionController.beginAuthorizationPreview();
+            && m_sessionController.beginAuthorization(true);
 }
 
 bool CompositorShell::endAuthorizationPreview()
 {
     return m_options.authorizationPreview
-            && m_sessionController.endAuthorizationPreview();
+            && m_sessionController.endAuthorization();
 }
 
 bool CompositorShell::init()
@@ -625,6 +625,14 @@ bool CompositorShell::init()
     if (m_options.login) {
         CF_CRITICAL(cfWayland) << "Nord-Wayland core does not provide a login shell";
         return false;
+    }
+
+    if (m_options.authorizationBrokerFd >= 0) {
+        m_authorizationBroker = std::make_unique<session::AuthorizationBroker>(
+                ScopedFd(m_options.authorizationBrokerFd), m_options.authorizationPreview,
+                m_sessionController, *m_seat.xkbTracker(), *mainLoop());
+        if (!m_authorizationBroker->start())
+            return false;
     }
 
     m_sessionTeardown.setCursorReset([this] {
@@ -684,7 +692,7 @@ bool CompositorShell::init()
 
     if (!m_options.login) {
         m_windowDebugService = std::make_unique<session::WindowDebugService>(&m_windowManager);
-        if (!m_options.authorizationPreview)
+        if (!m_options.authorizationPreview && m_options.authorizationBrokerFd < 0)
             m_windowDebugService->setInput(&m_inputManager);
         if (!m_options.noDrm)
             m_windowDebugService->setInputGate("/etc/cutefish/window-debug-input");
@@ -1278,6 +1286,7 @@ bool CompositorShell::notifyReady()
 
 CompositorShell::~CompositorShell()
 {
+    m_authorizationBroker.reset();
     m_decorationTheme.removeObserver(this);
     clearWallpapers();
     m_seat.removeObserver(this);
