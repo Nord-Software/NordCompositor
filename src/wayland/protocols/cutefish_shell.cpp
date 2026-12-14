@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 
@@ -480,14 +481,11 @@ void shellGetShellSurface(wl_client* client, wl_resource* resource, uint32_t id,
     setImplementation(shellSurfaceResource, &kShellSurfaceImplementation, std::move(shellSurface));
 }
 
-// A pin follows the compositor's task list, including windows which predate
-// the shell. Resolve actions again on the compositor thread so a stale click
-// cannot affect a different application after a focus change.
-class DockApplication final : public wm::WindowObserver
+// Both v4 pins and v5 task streams include windows which predate the shell.
+class DockObserver : public wm::WindowObserver
 {
-public:
-    DockApplication(wm::WindowManager* manager, wl_resource* resource, std::string appId)
-        : m_manager(manager), m_resource(resource), m_appId(std::move(appId))
+protected:
+    explicit DockObserver(wm::WindowManager* manager) : m_manager(manager)
     {
         for (auto* window : m_manager->windows())
             window->addObserver(this);
@@ -497,54 +495,16 @@ public:
         });
         m_removed = m_manager->windowRemoved.connect([this](wm::Window* window) {
             window->removeObserver(this);
+            removed(window);
             update();
         });
         m_activated = m_manager->activeWindowChanged.connect([this](wm::Window*) { update(); });
-        update();
     }
 
-    ~DockApplication() override
+    ~DockObserver() override
     {
         for (auto* window : m_manager->windows())
             window->removeObserver(this);
-    }
-
-    void activate()
-    {
-        if (!m_manager->allowsActivation() || m_manager->keyboardGrab())
-            return;
-        for (auto* window : m_manager->mruWindowTracker()->buildMruWindowList()) {
-            if (!matches(window))
-                continue;
-            if (window->isHidden())
-                m_manager->unhideApplication(window);
-            if (window->state()->isMinimized())
-                window->restore();
-            window->activate();
-            return;
-        }
-    }
-
-    void minimize()
-    {
-        if (!m_manager->allowsActivation() || m_manager->keyboardGrab())
-            return;
-        auto* active = activeTask();
-        if (active && matches(active))
-            active->minimize();
-    }
-
-    void onWindowApplicationIdChanged(wm::Window*) override { update(); }
-    void onWindowStateTypeChanged(wm::Window*, wm::WindowStateType) override { update(); }
-    void onWindowVisibilityChanged(wm::Window*, bool) override { update(); }
-    void onWindowTransientParentChanged(wm::Window*, wm::Window*) override { update(); }
-    void onWindowHiddenChanged(wm::Window*) override { update(); }
-
-private:
-    bool matches(const wm::Window* window) const
-    {
-        return !m_appId.empty() && window->applicationId() == m_appId
-            && wm::canIncludeWindowInMruList(window);
     }
 
     wm::Window* activeTask() const
@@ -553,6 +513,74 @@ private:
         while (active && active->transientParent())
             active = active->transientParent();
         return active;
+    }
+
+    bool canControl() const
+    {
+        return m_manager->allowsActivation() && !m_manager->keyboardGrab();
+    }
+
+    void activateTask(wm::Window* window)
+    {
+        if (window->isHidden())
+            m_manager->unhideApplication(window);
+        if (window->state()->isMinimized())
+            window->restore();
+        window->activate();
+    }
+
+    wm::WindowManager* const m_manager;
+
+private:
+    virtual void update() = 0;
+    virtual void removed(wm::Window*) { }
+
+    void onWindowApplicationIdChanged(wm::Window*) override { update(); }
+    void onWindowStateTypeChanged(wm::Window*, wm::WindowStateType) override { update(); }
+    void onWindowVisibilityChanged(wm::Window*, bool) override { update(); }
+    void onWindowTransientParentChanged(wm::Window*, wm::Window*) override { update(); }
+    void onWindowHiddenChanged(wm::Window*) override { update(); }
+
+    base::Subscription m_added;
+    base::Subscription m_removed;
+    base::Subscription m_activated;
+};
+
+class DockApplication final : public DockObserver
+{
+public:
+    DockApplication(wm::WindowManager* manager, wl_resource* resource, std::string appId)
+        : DockObserver(manager), m_resource(resource), m_appId(std::move(appId))
+    {
+        update();
+    }
+
+    void activate()
+    {
+        if (!canControl())
+            return;
+        for (auto* window : m_manager->mruWindowTracker()->buildMruWindowList()) {
+            if (!matches(window))
+                continue;
+            activateTask(window);
+            return;
+        }
+    }
+
+    void minimize()
+    {
+        if (!canControl())
+            return;
+        auto* active = activeTask();
+        if (active && matches(active))
+            active->minimize();
+    }
+
+private:
+    bool matches(const wm::Window* window) const
+    {
+        return !m_appId.empty() && window->applicationId() == m_appId
+            && wm::canIncludeWindowInMruList(window);
     }
 
     uint32_t state() const
@@ -575,7 +603,7 @@ private:
                      : CUTEFISH_DOCK_APPLICATION_V1_STATE_CLOSED;
     }
 
-    void update()
+    void update() override
     {
         const auto current = state();
         if (m_sent == current)
@@ -584,13 +612,9 @@ private:
         cutefish_dock_application_v1_send_changed(m_resource, current);
     }
 
-    wm::WindowManager* m_manager;
     wl_resource* m_resource;
     const std::string m_appId;
     std::optional<uint32_t> m_sent;
-    base::Subscription m_added;
-    base::Subscription m_removed;
-    base::Subscription m_activated;
 };
 
 const struct cutefish_dock_application_v1_interface kDockApplicationImplementation = {
@@ -612,10 +636,182 @@ void shellGetDockApplication(wl_client* client, wl_resource* resource, uint32_t 
                                                         base::strings::sanitizedUtf8(appId)));
 }
 
+// A token is only meaningful on its own trusted Dock resource. It never
+// names a program, and is never reassigned after close or an app ID change.
+class DockTasks final : public DockObserver, public compositor::SurfaceObserver
+{
+public:
+    DockTasks(wm::WindowManager* manager, wl_resource* resource, compositor::Surface* dock)
+        : DockObserver(manager), m_resource(resource), m_dock(dock)
+    {
+        m_dock->addSurfaceObserver(this);
+        update();
+    }
+
+    ~DockTasks() override
+    {
+        if (m_dock)
+            m_dock->removeSurfaceObserver(this);
+        for (auto& [window, task] : m_tasks)
+            if (task.target)
+                window->setMinimizedGeometry({});
+    }
+
+    void onSurfaceDestroying(compositor::Surface*) override
+    {
+        m_dock = nullptr;
+        update();
+    }
+
+    void activate(uint32_t token)
+    {
+        if (auto* window = resolve(token); window && canControl())
+            activateTask(window);
+    }
+
+    void minimize(uint32_t token)
+    {
+        if (auto* window = resolve(token); window && canControl() && activeTask() == window)
+            window->minimize();
+    }
+
+    void setTarget(uint32_t token, int x, int y, int width, int height)
+    {
+        auto* window = resolve(token);
+        if (!window || x < 0 || y < 0 || width <= 0 || height <= 0
+            || x > 32768 - width || y > 32768 - height)
+            return;
+        auto& task = m_tasks.at(window);
+        task.target = base::Rect(x, y, width, height);
+        place(window, task);
+    }
+
+private:
+    struct Task {
+        uint32_t token;
+        std::string appId;
+        uint32_t state;
+        std::optional<base::Rect> target;
+        uint64_t panelId = 0;
+    };
+
+    bool validDock() const
+    {
+        const auto* role = m_dock ? m_manager->shellMetadata(m_dock) : nullptr;
+        return role && role->role == WindowRole::Dock;
+    }
+
+    wm::Window* resolve(uint32_t token) const
+    {
+        if (validDock()) {
+            for (const auto& [window, task] : m_tasks) {
+                if (task.token == token && task.appId == window->applicationId()
+                    && wm::canIncludeWindowInMruList(window))
+                    return window;
+            }
+        }
+        return nullptr;
+    }
+
+    // The initial inventory and target requests can precede the first map.
+    void place(wm::Window* window, Task& task)
+    {
+        auto* panel = m_manager->windowForSurface(m_dock);
+        if (panel && panel->role() == WindowRole::Dock && panel->rootSurface() == m_dock) {
+            task.panelId = panel->id();
+            window->setMinimizedGeometry(panel, *task.target);
+        }
+    }
+
+    void removed(wm::Window* window) override
+    {
+        auto it = m_tasks.find(window);
+        if (it == m_tasks.end())
+            return;
+        const auto& task = it->second;
+        cutefish_dock_tasks_v1_send_changed(m_resource, task.token, task.appId.c_str(),
+                                            CUTEFISH_DOCK_APPLICATION_V1_STATE_CLOSED);
+        if (task.target)
+            window->setMinimizedGeometry({});
+        m_tasks.erase(it);
+    }
+
+    void update() override
+    {
+        const bool enabled = validDock();
+        const auto* active = activeTask();
+        for (auto* window : m_manager->windows()) {
+            if (!enabled || !wm::canIncludeWindowInMruList(window)) {
+                removed(window);
+                continue;
+            }
+            const auto& id = window->applicationId();
+            auto it = m_tasks.find(window);
+            if (it != m_tasks.end() && it->second.appId != id) {
+                removed(window);
+                it = m_tasks.end();
+            }
+            if (it == m_tasks.end()) {
+                if (!m_nextToken)
+                    continue;
+                it = m_tasks.emplace(window, Task{m_nextToken++, id,
+                    CUTEFISH_DOCK_APPLICATION_V1_STATE_CLOSED, std::nullopt}).first;
+            }
+            auto& task = it->second;
+            if (task.target && !task.panelId)
+                place(window, task);
+            const uint32_t state = window == active ? CUTEFISH_DOCK_APPLICATION_V1_STATE_FOCUSED
+                : window->state()->isMinimized() ? CUTEFISH_DOCK_APPLICATION_V1_STATE_MINIMIZED
+                                                 : CUTEFISH_DOCK_APPLICATION_V1_STATE_RUNNING;
+            if (state != task.state) {
+                task.state = state;
+                cutefish_dock_tasks_v1_send_changed(m_resource, task.token, id.c_str(), state);
+            }
+        }
+    }
+
+    wl_resource* const m_resource;
+    compositor::Surface* m_dock;
+    std::map<wm::Window*, Task> m_tasks;
+    uint32_t m_nextToken = 1;
+};
+
+const struct cutefish_dock_tasks_v1_interface kDockTasksImplementation = {
+    [](wl_client*, wl_resource* resource) { wl_resource_destroy(resource); },
+    [](wl_client*, wl_resource* resource, uint32_t token) {
+        getUserDataAs<DockTasks>(resource)->activate(token);
+    },
+    [](wl_client*, wl_resource* resource, uint32_t token) {
+        getUserDataAs<DockTasks>(resource)->minimize(token);
+    },
+    [](wl_client*, wl_resource* resource, uint32_t token, int32_t x, int32_t y, int32_t w, int32_t h) {
+        getUserDataAs<DockTasks>(resource)->setTarget(token, x, y, w, h);
+    },
+};
+
+void shellGetDockTasks(wl_client* client, wl_resource* resource, uint32_t id, wl_resource* dock)
+{
+    auto* manager = getUserDataAs<WaylandCutefishShell>(resource)->windowManager();
+    auto* surface = surfaceFromResource(dock);
+    auto* metadata = surface ? manager->shellMetadata(surface) : nullptr;
+    if (!metadata || metadata->role != WindowRole::Dock) {
+        wl_resource_post_error(resource, CUTEFISH_SHELL_V1_ERROR_ROLE, "expected a trusted Dock");
+        return;
+    }
+    auto* tasks = wl_resource_create(client, &cutefish_dock_tasks_v1_interface, 1, id);
+    if (!tasks) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    setImplementation(tasks, &kDockTasksImplementation,
+                      std::make_unique<DockTasks>(manager, tasks, surface));
+}
+
 const struct cutefish_shell_v1_interface kShellImplementation = {
     shellDestroy,
     shellGetShellSurface,
     shellGetDockApplication,
+    shellGetDockTasks,
 };
 
 void bindShell(wl_client* client, void* data, uint32_t version, uint32_t id)

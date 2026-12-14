@@ -20,7 +20,7 @@
     bumping the interface version.
   </description>
 
-  <interface name="cutefish_shell_v1" version="4">
+  <interface name="cutefish_shell_v1" version="5">
     <description summary="private shell interface">
       A factory for cutefish_shell_surface_v1 objects.
     </description>
@@ -58,9 +58,14 @@
       <arg name="id" type="new_id" interface="cutefish_dock_application_v1"/>
       <arg name="app_id" type="string"/>
     </request>
+    <request name="get_dock_tasks" since="5">
+      <description summary="track task windows on a trusted Dock surface"/>
+      <arg name="id" type="new_id" interface="cutefish_dock_tasks_v1"/>
+      <arg name="dock" type="object" interface="wl_surface"/>
+    </request>
   </interface>
 
-  <interface name="cutefish_shell_surface_v1" version="4">
+  <interface name="cutefish_shell_surface_v1" version="5">
     <description summary="shell metadata attached to a wl_surface">
       Describes what the compositor should make of a shell surface. All state
       here takes effect immediately rather than on the next wl_surface.commit:
@@ -180,6 +185,39 @@
     <event name="changed">
       <description summary="initial state and subsequent changes"/>
       <arg name="state" type="uint" enum="state"/>
+    </event>
+  </interface>
+
+  <interface name="cutefish_dock_tasks_v1" version="1">
+    <description summary="ordinary task windows for a single trusted Dock">
+      Each window has an opaque connection-local token until it closes.
+      App IDs are grouping hints only. No title, command or launch authority
+      crosses this interface. Requests for obsolete tokens are ignored.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <request name="activate">
+      <arg name="token" type="uint"/>
+    </request>
+    <request name="minimize">
+      <description summary="minimize only if this task still has focus"/>
+      <arg name="token" type="uint"/>
+    </request>
+    <request name="set_target">
+      <description summary="icon bounds in logical pixels local to the Dock surface"/>
+      <arg name="token" type="uint"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+    </request>
+    <event name="changed">
+      <description summary="initial inventory, then additions, updates and removals">
+        Closed retires the token. A change of app ID retires the old token
+        before announcing a new one. Windows without an app ID remain distinct.
+      </description>
+      <arg name="token" type="uint"/>
+      <arg name="app_id" type="string"/>
+      <arg name="state" type="uint" enum="cutefish_dock_application_v1.state"/>
     </event>
   </interface>
 </protocol>

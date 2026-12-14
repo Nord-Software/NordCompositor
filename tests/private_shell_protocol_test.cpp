@@ -507,6 +507,99 @@ TEST_F(PrivateShellProtocolTest, DockTracksAndControlsTheSelectedApplication)
     });
 }
 
+TEST_F(PrivateShellProtocolTest, DockTasksRequireADockEvenOnTheTrustedConnection)
+{
+    run([&](Client &c) {
+        ASSERT_TRUE(c.bindShell());
+        auto *ordinary = wl_compositor_create_surface(c.compositor);
+        auto *tasks = cutefish_shell_v1_get_dock_tasks(c.shell, ordinary);
+        EXPECT_LT(c.roundtrip(), 0);
+        EXPECT_EQ(EPROTO, wl_display_get_error(c.display));
+        const wl_interface *interface = nullptr;
+        uint32_t id = 0;
+        EXPECT_EQ(uint32_t(CUTEFISH_SHELL_V1_ERROR_ROLE),
+                  wl_display_get_protocol_error(c.display, &interface, &id));
+        EXPECT_EQ(&cutefish_shell_v1_interface, interface);
+        wl_proxy_destroy(reinterpret_cast<wl_proxy *>(tasks));
+        wl_proxy_destroy(reinterpret_cast<wl_proxy *>(ordinary));
+    });
+}
+
+TEST_F(PrivateShellProtocolTest, DockTasksTrackIndividualWindowsAndRetireStaleTokens)
+{
+    run([&](Client &c) {
+        ASSERT_TRUE(c.bindShell());
+        ASSERT_GE(cutefish_shell_v1_get_version(c.shell), 5u);
+        auto *first = c.makeToplevel("First", "editor");
+        c.map(first, base::Size(300, 200));
+        auto *dock = c.makeToplevel("Dock", "shell");
+        dock->shellSurface = cutefish_shell_v1_get_shell_surface(c.shell, dock->surface);
+        cutefish_shell_surface_v1_set_role(dock->shellSurface, CUTEFISH_SHELL_SURFACE_V1_ROLE_DOCK);
+
+        using Inventory = std::map<uint32_t, std::pair<std::string, uint32_t>>;
+        Inventory inventory;
+        static constexpr cutefish_dock_tasks_v1_listener listener = {
+            [](void *data, cutefish_dock_tasks_v1 *, uint32_t token, const char *id, uint32_t state) {
+                auto &items = *static_cast<Inventory *>(data);
+                if (state == CUTEFISH_DOCK_APPLICATION_V1_STATE_CLOSED)
+                    items.erase(token);
+                else
+                    items[token] = {id, state};
+            }
+        };
+        auto *tasks = cutefish_shell_v1_get_dock_tasks(c.shell, dock->surface);
+        cutefish_dock_tasks_v1_add_listener(tasks, &listener, &inventory);
+        c.sync();
+        ASSERT_EQ(1u, inventory.size());
+        const auto one = inventory.begin()->first;
+        EXPECT_EQ("editor", inventory.at(one).first);
+        cutefish_dock_tasks_v1_set_target(tasks, one, 12, 20, 64, 64);
+        c.map(dock, base::Size(96, 600));
+        ASSERT_EQ(1u, inventory.size());
+        check([&] {
+            auto *window = windowWithRole(wm::WindowRole::Normal);
+            ASSERT_NE(nullptr, window);
+            EXPECT_EQ(base::Size(64, 64), window->minimizedGeometry().size());
+        });
+
+        auto *second = c.makeToplevel("Second", "editor");
+        c.map(second, base::Size(300, 200));
+        ASSERT_EQ(2u, inventory.size());
+        const auto two = inventory.begin()->first == one ? inventory.rbegin()->first : inventory.begin()->first;
+        ASSERT_NE(one, two);
+        cutefish_dock_tasks_v1_minimize(tasks, one);
+        c.sync();
+        EXPECT_EQ(CUTEFISH_DOCK_APPLICATION_V1_STATE_RUNNING, inventory.at(one).second);
+        EXPECT_EQ(CUTEFISH_DOCK_APPLICATION_V1_STATE_FOCUSED, inventory.at(two).second);
+        cutefish_dock_tasks_v1_activate(tasks, one);
+        c.sync();
+        EXPECT_EQ(CUTEFISH_DOCK_APPLICATION_V1_STATE_FOCUSED, inventory.at(one).second);
+        cutefish_dock_tasks_v1_minimize(tasks, one);
+        c.sync();
+        EXPECT_EQ(CUTEFISH_DOCK_APPLICATION_V1_STATE_MINIMIZED, inventory.at(one).second);
+        cutefish_dock_tasks_v1_activate(tasks, one);
+        c.sync();
+        EXPECT_EQ(CUTEFISH_DOCK_APPLICATION_V1_STATE_FOCUSED, inventory.at(one).second);
+
+        check([&] { windowManager.activation()->activeWindow()->setApplicationId("changed"); });
+        c.sync();
+        ASSERT_EQ(2u, inventory.size());
+        EXPECT_FALSE(inventory.contains(one));
+        cutefish_dock_tasks_v1_minimize(tasks, one);
+        c.destroyWindowObjects(second);
+        cutefish_dock_tasks_v1_activate(tasks, two);
+        c.sync();
+        ASSERT_EQ(1u, inventory.size());
+        EXPECT_EQ("changed", inventory.begin()->second.first);
+        EXPECT_EQ(CUTEFISH_DOCK_APPLICATION_V1_STATE_FOCUSED, inventory.begin()->second.second);
+        c.destroyWindowObjects(dock);
+        c.sync();
+        EXPECT_TRUE(inventory.empty());
+        cutefish_dock_tasks_v1_destroy(tasks);
+        c.sync();
+    });
+}
+
 TEST_F(PrivateShellProtocolTest, DockIsMinimizedOnlyWhenAllTaskWindowsAreMinimized)
 {
     run([&](Client &c) {
