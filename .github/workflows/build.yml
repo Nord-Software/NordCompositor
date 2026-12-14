@@ -6,9 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
-    uses: cutefishos/.github/.github/workflows/build.yml@main
-    with:
-      dependencies: icons cutefish-toolkit cutefish-framework
-      packages: xwayland sound-theme-freedesktop python3-gi gir1.2-gtk-3.0 gtk-3-examples
+    uses: serjykalstryke/NordOS/.github/workflows/build.yml@main
