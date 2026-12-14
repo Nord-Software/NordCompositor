@@ -151,6 +151,19 @@ struct Client {
         return true;
     }
 
+    cutefish_dock_application_v1 *watchApplication(const char *id, uint32_t &state)
+    {
+        static constexpr cutefish_dock_application_v1_listener listener = {
+            [](void *data, cutefish_dock_application_v1 *, uint32_t value) {
+                *static_cast<uint32_t *>(data) = value;
+            }
+        };
+        auto *pin = cutefish_shell_v1_get_dock_application(shell, id);
+        cutefish_dock_application_v1_add_listener(pin, &listener, &state);
+        sync();
+        return pin;
+    }
+
     wl_buffer *makeBuffer(const base::Size &size)
     {
         const int stride = size.width() * 4;
@@ -445,6 +458,101 @@ TEST_F(PrivateShellProtocolTest, TheTrustedClientSeesThePrivateGlobal)
     });
 }
 
+TEST_F(PrivateShellProtocolTest, DockTracksAndControlsTheSelectedApplication)
+{
+    run([&](Client &c) {
+        ASSERT_TRUE(c.bindShell());
+        ASSERT_GE(cutefish_shell_v1_get_version(c.shell), 4u);
+        uint32_t state = UINT32_MAX;
+        auto *pin = c.watchApplication("org.nordos.write", state);
+        EXPECT_EQ(CUTEFISH_DOCK_APPLICATION_V1_STATE_CLOSED, state);
+
+        auto *editor = c.makeToplevel("Untitled", "org.nordos.write");
+        c.map(editor, base::Size(300, 200));
+        EXPECT_EQ(CUTEFISH_DOCK_APPLICATION_V1_STATE_FOCUSED, state);
+        auto *other = c.makeToplevel("Untitled", "org.nordos.other");
+        c.map(other, base::Size(300, 200));
+        EXPECT_EQ(CUTEFISH_DOCK_APPLICATION_V1_STATE_RUNNING, state);
+
+        // A stale request cannot minimize a different application's window.
+        cutefish_dock_application_v1_minimize(pin);
+        c.sync();
+        check([&] {
+            auto *active = windowManager.activation()->activeWindow();
+            ASSERT_NE(nullptr, active);
+            EXPECT_EQ("org.nordos.other", active->applicationId());
+        });
+        cutefish_dock_application_v1_activate(pin);
+        c.sync();
+        EXPECT_EQ(CUTEFISH_DOCK_APPLICATION_V1_STATE_FOCUSED, state);
+        cutefish_dock_application_v1_minimize(pin);
+        c.sync();
+        EXPECT_EQ(CUTEFISH_DOCK_APPLICATION_V1_STATE_MINIMIZED, state);
+        cutefish_dock_application_v1_activate(pin);
+        c.sync();
+        EXPECT_EQ(CUTEFISH_DOCK_APPLICATION_V1_STATE_FOCUSED, state);
+        check([&] {
+            auto *active = windowManager.activation()->activeWindow();
+            ASSERT_NE(nullptr, active);
+            EXPECT_EQ("org.nordos.write", active->applicationId());
+            EXPECT_FALSE(active->state()->isMinimized());
+        });
+
+        c.destroyWindowObjects(editor);
+        c.sync();
+        EXPECT_EQ(CUTEFISH_DOCK_APPLICATION_V1_STATE_CLOSED, state);
+        cutefish_dock_application_v1_activate(pin);
+        cutefish_dock_application_v1_destroy(pin);
+        c.sync();
+    });
+}
+
+TEST_F(PrivateShellProtocolTest, DockIsMinimizedOnlyWhenAllTaskWindowsAreMinimized)
+{
+    run([&](Client &c) {
+        ASSERT_TRUE(c.bindShell());
+        uint32_t state = UINT32_MAX;
+        auto *pin = c.watchApplication("editor", state);
+        auto *first = c.makeToplevel("First", "editor");
+        c.map(first, base::Size(300, 200));
+        auto *second = c.makeToplevel("Second", "editor");
+        c.map(second, base::Size(300, 200));
+        cutefish_dock_application_v1_minimize(pin);
+        c.sync();
+        auto *other = c.makeToplevel("Other", "other");
+        c.map(other, base::Size(300, 200));
+        EXPECT_EQ(CUTEFISH_DOCK_APPLICATION_V1_STATE_RUNNING, state);
+
+        c.destroyWindowObjects(first);
+        c.sync();
+        EXPECT_EQ(CUTEFISH_DOCK_APPLICATION_V1_STATE_MINIMIZED, state);
+        cutefish_dock_application_v1_activate(pin);
+        c.sync();
+        EXPECT_EQ(CUTEFISH_DOCK_APPLICATION_V1_STATE_FOCUSED, state);
+        cutefish_dock_application_v1_destroy(pin);
+        c.sync();
+    });
+}
+
+TEST_F(PrivateShellProtocolTest, DockFindsAnExistingWindowOnAnOrdinaryConnection)
+{
+    run([&](Client &c) {
+        ASSERT_TRUE(c.bindShell());
+        ASSERT_TRUE(awaitRole(wm::WindowRole::Normal));
+        uint32_t state = UINT32_MAX;
+        auto *pin = c.watchApplication("editor", state);
+        EXPECT_EQ(CUTEFISH_DOCK_APPLICATION_V1_STATE_FOCUSED, state);
+        check([&] { windowWithRole(wm::WindowRole::Normal)->setApplicationId("other"); });
+        c.sync();
+        EXPECT_EQ(CUTEFISH_DOCK_APPLICATION_V1_STATE_CLOSED, state);
+        cutefish_dock_application_v1_destroy(pin);
+        c.sync();
+    }, [](Client &c) {
+        auto *window = c.makeToplevel("Editor", "editor");
+        c.map(window, base::Size(320, 200));
+    });
+}
+
 TEST_F(PrivateShellProtocolTest, AnOrdinaryClientNeverSeesThePrivateGlobal)
 {
     run({}, [&](Client &c) {
@@ -522,7 +630,7 @@ TEST_F(PrivateShellProtocolTest, AnUnknownRoleIsAnError)
         ASSERT_TRUE(c.bindShell());
         XdgWindow *window = c.makeToplevel("Panel", "cutefish-filemanager");
         window->shellSurface = cutefish_shell_v1_get_shell_surface(c.shell, window->surface);
-        cutefish_shell_surface_v1_set_role(window->shellSurface, 1);
+        cutefish_shell_surface_v1_set_role(window->shellSurface, UINT32_MAX);
         EXPECT_EQ(uint32_t(CUTEFISH_SHELL_SURFACE_V1_ERROR_INVALID_ROLE), c.syncExpectingError());
         // Nothing more can be sent on the broken connection.
         for (auto &w : c.windows) {

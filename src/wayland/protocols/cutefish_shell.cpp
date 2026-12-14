@@ -19,9 +19,11 @@
 #include "wayland/privileged_client.h"
 #include "wayland/server_util.h"
 #include "wm/activation.h"
+#include "wm/mru_window_tracker.h"
 #include "wm/window.h"
 #include "wm/window_observer.h"
 #include "wm/window_manager.h"
+#include "wm/window_state.h"
 
 namespace nord::wayland {
 
@@ -478,9 +480,142 @@ void shellGetShellSurface(wl_client* client, wl_resource* resource, uint32_t id,
     setImplementation(shellSurfaceResource, &kShellSurfaceImplementation, std::move(shellSurface));
 }
 
+// A pin follows the compositor's task list, including windows which predate
+// the shell. Resolve actions again on the compositor thread so a stale click
+// cannot affect a different application after a focus change.
+class DockApplication final : public wm::WindowObserver
+{
+public:
+    DockApplication(wm::WindowManager* manager, wl_resource* resource, std::string appId)
+        : m_manager(manager), m_resource(resource), m_appId(std::move(appId))
+    {
+        for (auto* window : m_manager->windows())
+            window->addObserver(this);
+        m_added = m_manager->windowAdded.connect([this](wm::Window* window) {
+            window->addObserver(this);
+            update();
+        });
+        m_removed = m_manager->windowRemoved.connect([this](wm::Window* window) {
+            window->removeObserver(this);
+            update();
+        });
+        m_activated = m_manager->activeWindowChanged.connect([this](wm::Window*) { update(); });
+        update();
+    }
+
+    ~DockApplication() override
+    {
+        for (auto* window : m_manager->windows())
+            window->removeObserver(this);
+    }
+
+    void activate()
+    {
+        if (!m_manager->allowsActivation() || m_manager->keyboardGrab())
+            return;
+        for (auto* window : m_manager->mruWindowTracker()->buildMruWindowList()) {
+            if (!matches(window))
+                continue;
+            if (window->isHidden())
+                m_manager->unhideApplication(window);
+            if (window->state()->isMinimized())
+                window->restore();
+            window->activate();
+            return;
+        }
+    }
+
+    void minimize()
+    {
+        if (!m_manager->allowsActivation() || m_manager->keyboardGrab())
+            return;
+        auto* active = activeTask();
+        if (active && matches(active))
+            active->minimize();
+    }
+
+    void onWindowApplicationIdChanged(wm::Window*) override { update(); }
+    void onWindowStateTypeChanged(wm::Window*, wm::WindowStateType) override { update(); }
+    void onWindowVisibilityChanged(wm::Window*, bool) override { update(); }
+    void onWindowTransientParentChanged(wm::Window*, wm::Window*) override { update(); }
+    void onWindowHiddenChanged(wm::Window*) override { update(); }
+
+private:
+    bool matches(const wm::Window* window) const
+    {
+        return !m_appId.empty() && window->applicationId() == m_appId
+            && wm::canIncludeWindowInMruList(window);
+    }
+
+    wm::Window* activeTask() const
+    {
+        auto* active = m_manager->activation()->activeWindow();
+        while (active && active->transientParent())
+            active = active->transientParent();
+        return active;
+    }
+
+    uint32_t state() const
+    {
+        const auto* active = activeTask();
+        bool found = false;
+        bool running = false;
+        for (auto* window : m_manager->windows()) {
+            if (!matches(window))
+                continue;
+            if (window == active)
+                return CUTEFISH_DOCK_APPLICATION_V1_STATE_FOCUSED;
+            found = true;
+            if (!window->state()->isMinimized())
+                running = true;
+        }
+        if (running)
+            return CUTEFISH_DOCK_APPLICATION_V1_STATE_RUNNING;
+        return found ? CUTEFISH_DOCK_APPLICATION_V1_STATE_MINIMIZED
+                     : CUTEFISH_DOCK_APPLICATION_V1_STATE_CLOSED;
+    }
+
+    void update()
+    {
+        const auto current = state();
+        if (m_sent == current)
+            return;
+        m_sent = current;
+        cutefish_dock_application_v1_send_changed(m_resource, current);
+    }
+
+    wm::WindowManager* m_manager;
+    wl_resource* m_resource;
+    const std::string m_appId;
+    std::optional<uint32_t> m_sent;
+    base::Subscription m_added;
+    base::Subscription m_removed;
+    base::Subscription m_activated;
+};
+
+const struct cutefish_dock_application_v1_interface kDockApplicationImplementation = {
+    [](wl_client*, wl_resource* resource) { wl_resource_destroy(resource); },
+    [](wl_client*, wl_resource* resource) { getUserDataAs<DockApplication>(resource)->activate(); },
+    [](wl_client*, wl_resource* resource) { getUserDataAs<DockApplication>(resource)->minimize(); },
+};
+
+void shellGetDockApplication(wl_client* client, wl_resource* resource, uint32_t id, const char* appId)
+{
+    auto* shell = getUserDataAs<WaylandCutefishShell>(resource);
+    auto* pin = wl_resource_create(client, &cutefish_dock_application_v1_interface, 1, id);
+    if (!pin) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    setImplementation(pin, &kDockApplicationImplementation,
+                      std::make_unique<DockApplication>(shell->windowManager(), pin,
+                                                        base::strings::sanitizedUtf8(appId)));
+}
+
 const struct cutefish_shell_v1_interface kShellImplementation = {
     shellDestroy,
     shellGetShellSurface,
+    shellGetDockApplication,
 };
 
 void bindShell(wl_client* client, void* data, uint32_t version, uint32_t id)

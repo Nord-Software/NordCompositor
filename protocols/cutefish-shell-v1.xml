@@ -20,7 +20,7 @@
     bumping the interface version.
   </description>
 
-  <interface name="cutefish_shell_v1" version="3">
+  <interface name="cutefish_shell_v1" version="4">
     <description summary="private shell interface">
       A factory for cutefish_shell_surface_v1 objects.
     </description>
@@ -50,9 +50,17 @@
       <arg name="id" type="new_id" interface="cutefish_shell_surface_v1"/>
       <arg name="surface" type="object" interface="wl_surface"/>
     </request>
+    <request name="get_dock_application" since="4">
+      <description summary="follow one pinned application's windows">
+        Only available to the trusted shell. The Wayland app ID is a window
+        grouping hint. It grants no launch or application identity authority.
+      </description>
+      <arg name="id" type="new_id" interface="cutefish_dock_application_v1"/>
+      <arg name="app_id" type="string"/>
+    </request>
   </interface>
 
-  <interface name="cutefish_shell_surface_v1" version="3">
+  <interface name="cutefish_shell_surface_v1" version="4">
     <description summary="shell metadata attached to a wl_surface">
       Describes what the compositor should make of a shell surface. All state
       here takes effect immediately rather than on the next wl_surface.commit:
@@ -149,5 +157,29 @@
       <arg name="surface_width" type="uint"/>
       <arg name="expanded" type="uint"/>
     </request>
+  </interface>
+
+  <interface name="cutefish_dock_application_v1" version="1">
+    <description summary="a trusted dock's view of an application">
+      Tracks ordinary task windows with the requested app ID. Requests are
+      ignored if the target has disappeared or the session disallows activation.
+    </description>
+    <enum name="state">
+      <entry name="closed" value="0" summary="no task window"/>
+      <entry name="running" value="1" summary="a background window"/>
+      <entry name="minimized" value="2" summary="all windows minimized"/>
+      <entry name="focused" value="3" summary="an active window or dialog"/>
+    </enum>
+    <request name="destroy" type="destructor"/>
+    <request name="activate">
+      <description summary="restore and activate the most recently used window"/>
+    </request>
+    <request name="minimize">
+      <description summary="minimize only if the application still has focus"/>
+    </request>
+    <event name="changed">
+      <description summary="initial state and subsequent changes"/>
+      <arg name="state" type="uint" enum="state"/>
+    </event>
   </interface>
 </protocol>
