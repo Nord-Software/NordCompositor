@@ -8,6 +8,14 @@ being developed for Nord Software operating systems.
 It provides the foundation for the NordOS desktop and the
 dedicated writing environment of TypewriterOS.
 
+## Where to develop
+
+The active NordOS desktop compositor lives in
+[`NordOS/desktop/NordCompositor`](https://github.com/serjykalstryke/NordOS/tree/main/desktop/NordCompositor).
+For NordOS changes, use the [Forge development guide](https://github.com/serjykalstryke/NordOS/blob/main/docs/DEVELOPMENT.md) and work
+in that checkout. This standalone repository also provides the release
+history used by TypewriterOS.
+
 ## Responsibilities
 
 - Graphical surface composition.
@@ -66,9 +74,9 @@ Nord Compositor supports a single-application appliance mode.
 TypewriterOS uses this infrastructure to provide a dedicated
 Nord Write environment rather than a conventional desktop.
 
-The compositor remains independently maintained so that
-appliance behavior does not require a separate compositor
-codebase.
+TypewriterOS pins a standalone compositor release in its
+[release inputs](https://github.com/serjykalstryke/TypewriterOS/blob/main/distribution/release-inputs.tsv).
+That release and the active NordOS desktop checkout are separate inputs.
 
 ## Desktop design direction
 
@@ -115,7 +123,10 @@ were skipped because their test applications were unavailable.
 Inherited protocol identifiers and executable names remain
 for compatibility during the wider NordOS migration.
 
-## Building
+## Building the standalone source
+
+For the integrated desktop build, use Forge in NordOS. The following
+instructions apply to this standalone tree.
 
 The current implementation requires C++20, CMake 3.22
 or newer, the compatible toolkit and framework dependencies,
