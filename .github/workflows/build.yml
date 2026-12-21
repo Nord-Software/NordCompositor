@@ -11,4 +11,4 @@ permissions:
 
 jobs:
   build:
-    uses: serjykalstryke/NordOS/.github/workflows/build.yml@main
+    uses: Nord-Software/NordOS/.github/workflows/build.yml@main
